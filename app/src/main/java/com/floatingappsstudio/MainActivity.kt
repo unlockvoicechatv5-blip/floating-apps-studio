@@ -1,14 +1,16 @@
 package com.floatingappsstudio
 
+import android.app.ActivityOptions
 import android.content.Intent
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -28,19 +30,50 @@ data class AppEntry(val label: String, val packageName: String)
 
 class MainActivity : ComponentActivity() {
     private fun installedApps(): List<AppEntry> {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
-            .mapNotNull {
-                val name = it.loadLabel(packageManager)?.toString() ?: return@mapNotNull null
-                AppEntry(name, it.activityInfo.packageName)
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return packageManager.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+            .mapNotNull { resolveInfo ->
+                val name = resolveInfo.loadLabel(packageManager)?.toString() ?: return@mapNotNull null
+                AppEntry(name, resolveInfo.activityInfo.packageName)
             }
             .distinctBy { it.packageName }
             .sortedBy { it.label.lowercase() }
     }
 
+    private fun launchApp(packageName: String, tryFloating: Boolean) {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+        if (launchIntent == null) {
+            Toast.makeText(this, "This app does not provide a launch screen.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            if (tryFloating) {
+                // Android honors launch bounds only on devices/configurations that support freeform windows.
+                val bounds = Rect(36, 120, 900, 1500)
+                val options = ActivityOptions.makeBasic().setLaunchBounds(bounds)
+                startActivity(launchIntent, options.toBundle())
+                Toast.makeText(this, "Requested a floating window. Android/device support may vary.", Toast.LENGTH_LONG).show()
+            } else {
+                startActivity(launchIntent)
+            }
+        } catch (_: Exception) {
+            if (tryFloating) {
+                try {
+                    startActivity(launchIntent)
+                    Toast.makeText(this, "Freeform launch isn't available here; opened normally.", Toast.LENGTH_LONG).show()
+                } catch (_: Exception) {
+                    Toast.makeText(this, "Couldn't open this app.", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                Toast.makeText(this, "Couldn't open this app.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("floating_apps_studio", MODE_PRIVATE)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(
                 primary = Color(0xFF4659D8),
@@ -49,14 +82,22 @@ class MainActivity : ComponentActivity() {
             )) {
                 var apps by remember { mutableStateOf(installedApps()) }
                 var query by remember { mutableStateOf("") }
+                var favoritesOnly by remember { mutableStateOf(false) }
+                var favorites by remember {
+                    mutableStateOf(prefs.getStringSet("favorite_apps", emptySet())?.toSet() ?: emptySet())
+                }
                 val overlayAllowed = Settings.canDrawOverlays(this)
+                val visibleApps = apps.filter {
+                    it.label.contains(query, true) && (!favoritesOnly || favorites.contains(it.packageName))
+                }
+
                 Scaffold(
                     topBar = {
                         TopAppBar(
                             title = { Text("Floating Apps Studio") },
                             actions = {
                                 IconButton(onClick = { apps = installedApps() }) {
-                                    Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                                    Icon(Icons.Default.Refresh, contentDescription = "Refresh apps")
                                 }
                             }
                         )
@@ -67,13 +108,14 @@ class MainActivity : ComponentActivity() {
                             .padding(padding).padding(16.dp)
                     ) {
                         Text("Your multitasking space", style = MaterialTheme.typography.headlineSmall)
-                        Text("Launch installed apps or open your floating mini-tools.", color = Color.Gray)
-                        Spacer(Modifier.height(14.dp))
+                        Text("Choose apps from your phone and try opening them in Android freeform windows.", color = Color.Gray)
+                        Spacer(Modifier.height(12.dp))
+
                         if (!overlayAllowed) {
                             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFECEFFF))) {
                                 Column(Modifier.padding(14.dp)) {
                                     Text("Allow display over other apps")
-                                    Text("Required for floating mini-app windows.", style = MaterialTheme.typography.bodySmall)
+                                    Text("This permission is for Floating Apps Studio's own mini-windows, not for embedding other apps.", style = MaterialTheme.typography.bodySmall)
                                     Button(onClick = {
                                         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                                     }) { Text("Grant permission") }
@@ -81,30 +123,70 @@ class MainActivity : ComponentActivity() {
                             }
                             Spacer(Modifier.height(12.dp))
                         }
+
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { openMiniWindow("Notes") }, enabled = overlayAllowed) { Text("Open Notes") }
                             OutlinedButton(onClick = { openMiniWindow("Calculator") }, enabled = overlayAllowed) { Text("Calculator") }
                         }
                         Spacer(Modifier.height(14.dp))
+
                         OutlinedTextField(
-                            value = query, onValueChange = { query = it },
+                            value = query,
+                            onValueChange = { query = it },
                             modifier = Modifier.fillMaxWidth(),
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                            placeholder = { Text("Search installed apps") },
+                            placeholder = { Text("Search all launchable apps") },
                             singleLine = true
                         )
                         Spacer(Modifier.height(8.dp))
-                        Text("Installed apps", style = MaterialTheme.typography.titleMedium)
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(apps.filter { it.label.contains(query, true) }) { app ->
-                                Card(modifier = Modifier.fillMaxWidth().clickable {
-                                    packageManager.getLaunchIntentForPackage(app.packageName)?.let { startActivity(it) }
-                                }) {
-                                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Default.Apps, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                        Spacer(Modifier.width(12.dp))
-                                        Text(app.label, modifier = Modifier.weight(1f))
-                                        Icon(Icons.Default.OpenInNew, contentDescription = "Launch", tint = Color.Gray)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Apps on your phone", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { favoritesOnly = !favoritesOnly }) {
+                                Text(if (favoritesOnly) "Show all" else "My apps ★")
+                            }
+                        }
+                        Text("Tap Open for normal launch, or Try floating for a system freeform window when your device supports it.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                        Spacer(Modifier.height(6.dp))
+
+                        if (visibleApps.isEmpty()) {
+                            Text(
+                                if (favoritesOnly) "No saved apps yet. Tap ★ beside an app to add it here." else "No matching apps found.",
+                                color = Color.Gray,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        } else {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                items(visibleApps, key = { it.packageName }) { app ->
+                                    Card(modifier = Modifier.fillMaxWidth()) {
+                                        Column(Modifier.padding(10.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Icon(Icons.Default.Apps, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                                Spacer(Modifier.width(10.dp))
+                                                Text(app.label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                                TextButton(onClick = {
+                                                    val updated = favorites.toMutableSet()
+                                                    if (!updated.add(app.packageName)) updated.remove(app.packageName)
+                                                    favorites = updated
+                                                    prefs.edit().putStringSet("favorite_apps", updated).apply()
+                                                }) {
+                                                    Text(if (favorites.contains(app.packageName)) "★" else "☆")
+                                                }
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                                OutlinedButton(
+                                                    onClick = { launchApp(app.packageName, false) },
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(Icons.Default.OpenInNew, contentDescription = null)
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text("Open")
+                                                }
+                                                Button(
+                                                    onClick = { launchApp(app.packageName, true) },
+                                                    modifier = Modifier.weight(1f)
+                                                ) { Text("Try floating") }
+                                            }
+                                        }
                                     }
                                 }
                             }
